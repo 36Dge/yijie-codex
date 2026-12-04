@@ -1,0 +1,367 @@
+diff --git a/codex-mcp/src/elicitation.rs b/codex-mcp/src/elicitation.rs
+--- a/codex-mcp/src/elicitation.rs
++++ b/codex-mcp/src/elicitation.rs
+@@ -44,6 +44,12 @@
+ }
+ 
+ pub trait ElicitationReviewer: Send + Sync {
++    /// Query the current turn for a scoped Full grant on empty confirmations.
++    /// Non-session reviewers have no such grant.
++    fn confirmed_turn_full_access(&self) -> BoxFuture<'static, bool> {
++        std::future::ready(false).boxed()
++    }
++
+     fn review(
+         &self,
+         request: ElicitationReviewRequest,
+@@ -211,17 +217,27 @@
+                     .lock()
+                     .map(|profile| profile.clone())
+                     .unwrap_or_default();
+-                if mcp_permission_prompt_is_auto_approved(
+-                    approval_policy,
+-                    &permission_profile,
+-                    McpPermissionPromptAutoApproveContext::default(),
+-                ) && can_auto_accept_elicitation(&elicitation)
++                if can_auto_accept_elicitation(&elicitation)
++                    && approval_policy == AskForApproval::Never
+                 {
+-                    return Ok(ElicitationResponse {
+-                        action: ElicitationAction::Accept,
+-                        content: Some(serde_json::json!({})),
+-                        meta: None,
+-                    });
++                    let confirmed_full_access = match reviewer.as_ref() {
++                        Some(reviewer) => reviewer.confirmed_turn_full_access().await,
++                        None => false,
++                    };
++                    if mcp_permission_prompt_is_auto_approved(
++                        approval_policy,
++                        &permission_profile,
++                        McpPermissionPromptAutoApproveContext {
++                            confirmed_full_access,
++                            ..Default::default()
++                        },
++                    ) {
++                        return Ok(ElicitationResponse {
++                            action: ElicitationAction::Accept,
++                            content: Some(serde_json::json!({})),
++                            meta: None,
++                        });
++                    }
+                 }
+ 
+                 if elicitation_is_rejected_by_policy(approval_policy) {
+diff --git a/codex-mcp/src/mcp/mod.rs b/codex-mcp/src/mcp/mod.rs
+--- a/codex-mcp/src/mcp/mod.rs
++++ b/codex-mcp/src/mcp/mod.rs
+@@ -89,17 +89,21 @@
+         return false;
+     }
+ 
+-    match permission_profile {
+-        PermissionProfile::Disabled | PermissionProfile::External { .. } => true,
+-        PermissionProfile::Managed { file_system, .. } => {
+-            file_system.to_sandbox_policy().has_full_disk_write_access()
++    context.confirmed_full_access
++        || match permission_profile {
++            PermissionProfile::Disabled | PermissionProfile::External { .. } => true,
++            PermissionProfile::Managed { file_system, .. } => {
++                file_system.to_sandbox_policy().has_full_disk_write_access()
++            }
+         }
+-    }
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+ pub struct McpPermissionPromptAutoApproveContext {
+     pub tool_approval_mode: Option<AppToolApproval>,
++    /// A trusted turn owner selected Full while retaining resource exclusions.
++    /// This affects the native approval decision only, never sandbox permissions.
++    pub confirmed_full_access: bool,
+ }
+ 
+ /// MCP runtime settings derived from `codex_core::config::Config`.
+diff --git a/codex-mcp/src/mcp/mod_tests.rs b/codex-mcp/src/mcp/mod_tests.rs
+--- a/codex-mcp/src/mcp/mod_tests.rs
++++ b/codex-mcp/src/mcp/mod_tests.rs
+@@ -80,6 +80,31 @@
+ }
+ 
+ #[test]
++fn confirmed_scoped_full_uses_native_full_precedence_for_every_tool_mode() {
++    let profile = PermissionProfile::read_only();
++    for mode in [
++        AppToolApproval::Auto,
++        AppToolApproval::Prompt,
++        AppToolApproval::Writes,
++        AppToolApproval::Approve,
++    ] {
++        let context = McpPermissionPromptAutoApproveContext {
++            tool_approval_mode: Some(mode),
++            confirmed_full_access: true,
++        };
++        assert!(mcp_permission_prompt_is_auto_approved(
++            AskForApproval::Never,
++            &profile,
++            context
++        ));
++        assert_eq!(
++            mcp_permission_prompt_is_auto_approved(AskForApproval::OnRequest, &profile, context),
++            mode == AppToolApproval::Approve,
++        );
++    }
++}
++
++#[test]
+ fn mcp_prompt_auto_approval_honors_approved_tools_in_all_permission_modes() {
+     for approval_policy in [
+         AskForApproval::UnlessTrusted,
+@@ -98,6 +123,7 @@
+             &PermissionProfile::read_only(),
+             McpPermissionPromptAutoApproveContext {
+                 tool_approval_mode: Some(AppToolApproval::Approve),
++                ..Default::default()
+             },
+         ));
+     }
+@@ -107,6 +133,7 @@
+         &PermissionProfile::read_only(),
+         McpPermissionPromptAutoApproveContext {
+             tool_approval_mode: Some(AppToolApproval::Auto),
++            ..Default::default()
+         },
+     ));
+ }
+@@ -118,6 +145,7 @@
+         &PermissionProfile::read_only(),
+         McpPermissionPromptAutoApproveContext {
+             tool_approval_mode: Some(AppToolApproval::Auto),
++            ..Default::default()
+         },
+     ));
+ }
+diff --git a/core/src/mcp_skill_dependencies.rs b/core/src/mcp_skill_dependencies.rs
+--- a/core/src/mcp_skill_dependencies.rs
++++ b/core/src/mcp_skill_dependencies.rs
+@@ -21,7 +21,6 @@
+ use crate::skills::model::SkillToolDependency;
+ use codex_mcp::ElicitationReviewerHandle;
+ use codex_mcp::McpOAuthLoginSupport;
+-use codex_mcp::McpPermissionPromptAutoApproveContext;
+ use codex_mcp::mcp_permission_prompt_is_auto_approved;
+ use codex_mcp::oauth_login_support;
+ use codex_mcp::resolve_oauth_scopes;
+@@ -212,7 +211,7 @@
+     if mcp_permission_prompt_is_auto_approved(
+         turn_context.approval_policy.value(),
+         &turn_context.permission_profile(),
+-        McpPermissionPromptAutoApproveContext::default(),
++        turn_context.mcp_approval_context(),
+     ) {
+         return true;
+     }
+diff --git a/core/src/mcp_tool_call.rs b/core/src/mcp_tool_call.rs
+--- a/core/src/mcp_tool_call.rs
++++ b/core/src/mcp_tool_call.rs
+@@ -1298,55 +1298,6 @@
+     .await
+ }
+ 
+-// The account Host selects the named profile on each turn after checking local
+-// consent. Its private-directory exclusions are independent of MCP tool use.
+-fn account_full_access_for_mcp_tool(
+-    turn: &TurnContext,
+-    server: &str,
+-    registered_market: bool,
+-) -> bool {
+-    if turn.app_server_client_name.as_deref() != Some("yijie_agent_host")
+-        || turn.approval_policy.value() != AskForApproval::Never
+-        || !turn
+-            .permission_profile
+-            .network_sandbox_policy()
+-            .is_enabled()
+-        || !turn
+-            .config
+-            .permissions
+-            .active_permission_profile()
+-            .is_some_and(|profile| profile.id == "yijie-local-full")
+-    {
+-        return false;
+-    }
+-    if registered_market {
+-        return true;
+-    }
+-
+-    // A market call has already registered with its owner. Built-in services
+-    // are the enabled, authenticated loopback transports installed by the Host.
+-    let expected_token = match server {
+-        "yijie_media" => "YIJIE_MEDIA_MCP_TOKEN",
+-        "yijie_artifacts" => "YIJIE_ARTIFACT_MCP_TOKEN",
+-        "yijie_web" => "YIJIE_BUILTIN_WEB_MCP_TOKEN",
+-        _ => return false,
+-    };
+-    turn.config
+-        .mcp_servers
+-        .get()
+-        .get(server)
+-        .is_some_and(|config| {
+-            config.enabled
+-                && matches!(
+-                    &config.transport,
+-                    codex_config::McpServerTransportConfig::StreamableHttp {
+-                        url, bearer_token_env_var: Some(token), ..
+-                    } if token == expected_token && Url::parse(url).is_ok_and(|url|
+-                        url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
+-                )
+-        })
+-}
+-
+ #[allow(clippy::too_many_arguments)]
+ async fn maybe_request_scoped_mcp_tool_approval(
+     sess: &Arc<Session>,
+@@ -1361,18 +1312,20 @@
+     let turn_context = &step_context.turn;
+     let manager = step_context.mcp.manager();
+     let approvals_reviewer = mcp_approvals_reviewer(turn_context, &invocation.server, metadata);
++    let approval_context = turn_context.mcp_approval_context();
+     if mcp_permission_prompt_is_auto_approved(
+         turn_context.approval_policy.value(),
+         &turn_context.permission_profile(),
+         McpPermissionPromptAutoApproveContext {
+             tool_approval_mode: Some(approval_mode),
++            ..approval_context
+         },
+     ) {
+         if let Some(binding) = market
+             && mcp_permission_prompt_is_auto_approved(
+                 turn_context.approval_policy.value(),
+                 &turn_context.permission_profile(),
+-                McpPermissionPromptAutoApproveContext::default(),
++                approval_context,
+             )
+         {
+             binding.mark("native_full");
+@@ -1380,9 +1333,6 @@
+         return None;
+     }
+ 
+-    let account_full = approval_mode == AppToolApproval::Auto
+-        && approvals_reviewer == ApprovalsReviewer::User
+-        && account_full_access_for_mcp_tool(turn_context, &invocation.server, market.is_some());
+     if let Some(binding) = market
+         && approval_mode == AppToolApproval::Auto
+         && binding.remembered(sess).await
+@@ -1391,11 +1341,6 @@
+     }
+     let annotations = metadata.and_then(|metadata| metadata.annotations.as_ref());
+     if !requires_mcp_tool_approval_for_mode(annotations, approval_mode) {
+-        if account_full
+-            && let Some(binding) = market
+-        {
+-            binding.mark("native_full");
+-        }
+         return None;
+     }
+ 
+@@ -1438,15 +1383,6 @@
+             });
+         }
+         None => {}
+-    }
+-
+-    // Honor a native permission-request hook before using the account grant.
+-    // The market owner still has to seal this call before tools/call can run.
+-    if account_full {
+-        if let Some(binding) = market {
+-            binding.mark("native_full");
+-        }
+-        return None;
+     }
+ 
+     let tool_call_mcp_elicitation_enabled = turn_context
+diff --git a/core/src/session/market_approval.rs b/core/src/session/market_approval.rs
+--- a/core/src/session/market_approval.rs
++++ b/core/src/session/market_approval.rs
+@@ -2,7 +2,7 @@
+ //! The Host reads the frozen review over its private Worker pipe. Every accept,
+ //! including a memory hit, needs a second, call-specific owner acknowledgement.
+ use super::*;
+-use codex_mcp::{McpPermissionPromptAutoApproveContext, mcp_permission_prompt_is_auto_approved};
++use codex_mcp::mcp_permission_prompt_is_auto_approved;
+ use codex_protocol::approvals::ElicitationRequest;
+ use serde::Deserialize;
+ use serde_json::{Value as Json, json};
+@@ -119,7 +119,7 @@
+             if mcp_permission_prompt_is_auto_approved(
+                 turn.approval_policy.value(),
+                 &turn.permission_profile(),
+-                McpPermissionPromptAutoApproveContext::default(),
++                turn.mcp_approval_context(),
+             ) {
+                 return Ok(owner(session, turn, reference, "native_full", scope, &[]).await);
+             }
+diff --git a/core/src/session/mcp.rs b/core/src/session/mcp.rs
+--- a/core/src/session/mcp.rs
++++ b/core/src/session/mcp.rs
+@@ -65,6 +65,21 @@
+ }
+ 
+ impl ElicitationReviewer for GuardianMcpElicitationReviewer {
++    fn confirmed_turn_full_access(&self) -> BoxFuture<'static, bool> {
++        let session = self.session.clone();
++        Box::pin(async move {
++            let Some(session) = session.upgrade() else {
++                return false;
++            };
++            session
++                .active_turn_context_and_cancellation_token()
++                .await
++                .is_some_and(|(turn, cancel)| {
++                    !cancel.is_cancelled() && turn.mcp_approval_context().confirmed_full_access
++                })
++        })
++    }
++
+     fn review(
+         &self,
+         request: ElicitationReviewRequest,
+diff --git a/core/src/session/turn_context.rs b/core/src/session/turn_context.rs
+--- a/core/src/session/turn_context.rs
++++ b/core/src/session/turn_context.rs
+@@ -3,6 +3,7 @@
+ use crate::shell_snapshot::ShellSnapshotFile;
+ use codex_core_skills::HostSkillsSnapshot;
+ use codex_file_system::FileSystemSandboxContext;
++use codex_mcp::McpPermissionPromptAutoApproveContext;
+ use codex_model_provider::SharedModelProvider;
+ use codex_model_provider::create_model_provider;
+ use codex_protocol::SessionId;
+@@ -154,6 +155,27 @@
+     pub(crate) fn item_ids_enabled(&self) -> bool {
+         self.config.features.enabled(Feature::ItemIds)
+             || matches!(self.history_mode, ThreadHistoryMode::Paginated)
++    }
++
++    pub(crate) fn mcp_approval_context(&self) -> McpPermissionPromptAutoApproveContext {
++        // This name is resolved by the native Host on each turn after account
++        // consent is checked. Use the turn snapshot, including after a resume.
++        let confirmed_full_access = self.app_server_client_name.as_deref()
++            == Some("yijie_agent_host")
++            && self.approval_policy.value() == AskForApproval::Never
++            && self
++                .permission_profile
++                .network_sandbox_policy()
++                .is_enabled()
++            && self
++                .config
++                .permissions
++                .active_permission_profile()
++                .is_some_and(|profile| profile.id == "yijie-local-full");
++        McpPermissionPromptAutoApproveContext {
++            confirmed_full_access,
++            ..Default::default()
++        }
+     }
+ 
+     pub(crate) fn permission_profile(&self) -> PermissionProfile {

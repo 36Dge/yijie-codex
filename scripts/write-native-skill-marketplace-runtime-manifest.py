@@ -18,6 +18,7 @@ def reviewed_patches(patch_dir, profile="input-only"):
         "0038-minimax-search-source-titles.patch",
         "0039-empty-assistant-replay.patch",
         "0040-account-mcp-tool-approval.patch",
+        "0041-native-full-tool-approval.patch",
     )]
     if any(not patch.is_file() or patch.is_symlink() for patch in patches):
         raise SystemExit("Reviewed local Runtime patch unavailable")
