@@ -1,5 +1,9 @@
 # Upstream
 
+## 2026-12-04 · 个人账号的 MCP 工具审批
+
+补丁 `0040-account-mcp-tool-approval.patch` 在工具调用时读取本轮的账号完全访问配置。它处理已登记的市场调用和 Host 管理的本机工具，保留原生逐工具审批配置、权限钩子和市场单笔回执。账号私有目录仍由原文件策略保护。构建入口为 `scripts/build-native-skill-marketplace.sh`。
+
 ## 2026-11-25 · Responses 历史输入
 
 日常候选在 0038 之后重放 `0039-empty-assistant-replay.patch`。所有使用共用 Responses 请求构造器的模型均在发送前整理助手文本，原始历史可继续用于恢复与审计。沿用固定上游和 `scripts/build-native-skill-marketplace.sh` 的内容寻址构建流程。

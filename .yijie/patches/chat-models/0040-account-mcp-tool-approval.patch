@@ -1,0 +1,97 @@
+diff --git a/core/src/mcp_tool_call.rs b/core/src/mcp_tool_call.rs
+--- a/core/src/mcp_tool_call.rs
++++ b/core/src/mcp_tool_call.rs
+@@ -1298,6 +1298,55 @@
+     .await
+ }
+ 
++// The account Host selects the named profile on each turn after checking local
++// consent. Its private-directory exclusions are independent of MCP tool use.
++fn account_full_access_for_mcp_tool(
++    turn: &TurnContext,
++    server: &str,
++    registered_market: bool,
++) -> bool {
++    if turn.app_server_client_name.as_deref() != Some("yijie_agent_host")
++        || turn.approval_policy.value() != AskForApproval::Never
++        || !turn
++            .permission_profile
++            .network_sandbox_policy()
++            .is_enabled()
++        || !turn
++            .config
++            .permissions
++            .active_permission_profile()
++            .is_some_and(|profile| profile.id == "yijie-local-full")
++    {
++        return false;
++    }
++    if registered_market {
++        return true;
++    }
++
++    // A market call has already registered with its owner. Built-in services
++    // are the enabled, authenticated loopback transports installed by the Host.
++    let expected_token = match server {
++        "yijie_media" => "YIJIE_MEDIA_MCP_TOKEN",
++        "yijie_artifacts" => "YIJIE_ARTIFACT_MCP_TOKEN",
++        "yijie_web" => "YIJIE_BUILTIN_WEB_MCP_TOKEN",
++        _ => return false,
++    };
++    turn.config
++        .mcp_servers
++        .get()
++        .get(server)
++        .is_some_and(|config| {
++            config.enabled
++                && matches!(
++                    &config.transport,
++                    codex_config::McpServerTransportConfig::StreamableHttp {
++                        url, bearer_token_env_var: Some(token), ..
++                    } if token == expected_token && Url::parse(url).is_ok_and(|url|
++                        url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
++                )
++        })
++}
++
+ #[allow(clippy::too_many_arguments)]
+ async fn maybe_request_scoped_mcp_tool_approval(
+     sess: &Arc<Session>,
+@@ -1331,6 +1380,9 @@
+         return None;
+     }
+ 
++    let account_full = approval_mode == AppToolApproval::Auto
++        && approvals_reviewer == ApprovalsReviewer::User
++        && account_full_access_for_mcp_tool(turn_context, &invocation.server, market.is_some());
+     if let Some(binding) = market
+         && approval_mode == AppToolApproval::Auto
+         && binding.remembered(sess).await
+@@ -1339,6 +1391,11 @@
+     }
+     let annotations = metadata.and_then(|metadata| metadata.annotations.as_ref());
+     if !requires_mcp_tool_approval_for_mode(annotations, approval_mode) {
++        if account_full
++            && let Some(binding) = market
++        {
++            binding.mark("native_full");
++        }
+         return None;
+     }
+ 
+@@ -1381,6 +1438,15 @@
+             });
+         }
+         None => {}
++    }
++
++    // Honor a native permission-request hook before using the account grant.
++    // The market owner still has to seal this call before tools/call can run.
++    if account_full {
++        if let Some(binding) = market {
++            binding.mark("native_full");
++        }
++        return None;
+     }
+ 
+     let tool_call_mcp_elicitation_enabled = turn_context
