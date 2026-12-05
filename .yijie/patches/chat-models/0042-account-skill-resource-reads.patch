@@ -1,0 +1,185 @@
+diff --git a/core-skills/src/system.rs b/core-skills/src/system.rs
+--- a/core-skills/src/system.rs
++++ b/core-skills/src/system.rs
+@@ -1,5 +1,5 @@
+ pub(crate) use codex_skills::install_system_skills;
+-pub(crate) use codex_skills::system_cache_root_dir;
++pub use codex_skills::system_cache_root_dir;
+ 
+ use codex_utils_absolute_path::AbsolutePathBuf;
+ 
+diff --git a/core-skills/src/model.rs b/core-skills/src/model.rs
+--- a/core-skills/src/model.rs
++++ b/core-skills/src/model.rs
+@@ -101,6 +101,10 @@
+ }
+ 
+ impl SkillLoadOutcome {
++    pub fn discovery_root_for_skill(&self, skill: &SkillMetadata) -> Option<&AbsolutePathBuf> {
++        self.skill_root_by_path.get(&skill.path_to_skills_md)
++    }
++
+     pub fn is_skill_enabled(&self, skill: &SkillMetadata) -> bool {
+         !self.disabled_paths.contains(&skill.path_to_skills_md)
+     }
+diff --git a/core/src/session/turn_context.rs b/core/src/session/turn_context.rs
+--- a/core/src/session/turn_context.rs
++++ b/core/src/session/turn_context.rs
+@@ -149,6 +149,126 @@
+ enum TurnMultiAgentRuntime {
+     ResolveAndStore,
+     Preview,
++}
++
++/// The account policy denies the application's private directory. Expose only
++/// the enabled packages returned by native discovery for this turn and version.
++/// The session's base profile stays unchanged for the next turn or resume.
++fn account_skill_permissions(
++    config: &mut Config,
++    session: &SessionConfiguration,
++    skills: &HostSkillsSnapshot,
++    cwd: &AbsolutePathBuf,
++) -> PermissionProfile {
++    let base = session.permission_profile();
++    let Some(active) = session.active_permission_profile() else {
++        return base;
++    };
++    if session.app_server_client_name.as_deref() != Some("yijie_agent_host")
++        || config.input_only
++        || !matches!(
++            active.id.as_str(),
++            "yijie-local-workspace" | "yijie-local-full"
++        )
++        || !matches!(base, PermissionProfile::Managed { .. })
++    {
++        return base;
++    }
++
++    let system_root = codex_core_skills::system::system_cache_root_dir(&config.codex_home);
++    let user_skills = system_root.parent();
++    let legacy_skills = config
++        .codex_home
++        .parent()
++        .map(|account| account.join("skills/installed"));
++    let store = codex_core_plugins::store::PluginStore::new(config.codex_home.to_path_buf());
++    let outcome = skills.outcome();
++    let mut roots = Vec::new();
++    let mut legacy_private_files = Vec::new();
++    for (skill, enabled) in outcome.skills_with_enabled() {
++        if !enabled {
++            continue;
++        }
++        let entry = &skill.path_to_skills_md;
++        let Some(dir) = entry.parent() else {
++            continue;
++        };
++        let legacy = skill.plugin_id.is_none()
++            && skill.scope == codex_protocol::protocol::SkillScope::User
++            && legacy_skills
++                .as_ref()
++                .is_some_and(|installed| dir.parent().as_ref() == Some(installed))
++            && outcome.discovery_root_for_skill(skill) == Some(&dir);
++        let owned = match (skill.scope, skill.plugin_id.as_deref()) {
++            (codex_protocol::protocol::SkillScope::System, None) => {
++                dir.parent().as_ref() == Some(&system_root)
++            }
++            (codex_protocol::protocol::SkillScope::User, Some(key)) => {
++                let Ok(id) = codex_plugin::PluginId::parse(key) else {
++                    continue;
++                };
++                matches!(id.marketplace_name.as_str(), "yijie-builtin" | "yijie-user")
++                    && store
++                        .active_plugin_root(&id)
++                        .is_some_and(|package| dir != package && dir.starts_with(package.as_path()))
++            }
++            (codex_protocol::protocol::SkillScope::User, None) => {
++                legacy
++                    || user_skills.as_ref().is_some_and(|user| {
++                        outcome.discovery_root_for_skill(skill) == Some(user)
++                            && dir != *user
++                            && dir.starts_with(user.as_path())
++                            && !dir.starts_with(system_root.as_path())
++                    })
++            }
++            _ => false,
++        };
++        if owned
++            && entry.file_name() == Some(std::ffi::OsStr::new("SKILL.md"))
++            && std::fs::canonicalize(entry).as_deref().ok() == Some(entry.as_path())
++        {
++            if legacy {
++                // The compatibility installer keeps management files alongside its payload.
++                legacy_private_files
++                    .extend([dir.join(".yijie-install.json"), dir.join(".yijie-disabled")]);
++            }
++            roots.push(dir);
++        }
++    }
++    let fs = base.file_system_sandbox_policy();
++    let mut expanded = fs
++        .clone()
++        .with_additional_readable_roots(cwd.as_path(), &roots);
++    if fs == expanded {
++        return base;
++    }
++    for path in legacy_private_files {
++        expanded
++            .entries
++            .push(codex_protocol::permissions::FileSystemSandboxEntry {
++                path: codex_protocol::permissions::FileSystemPath::Path { path },
++                access: codex_protocol::permissions::FileSystemAccessMode::Deny,
++            });
++    }
++    let profile = PermissionProfile::from_runtime_permissions_with_enforcement(
++        base.enforcement(),
++        &expanded,
++        base.network_sandbox_policy(),
++    );
++    let snapshot = crate::config::PermissionProfileSnapshot::active_with_profile_workspace_roots(
++        profile.clone(),
++        active,
++        session.profile_workspace_roots().to_vec(),
++    );
++    if config
++        .permissions
++        .set_permission_profile_from_session_snapshot(snapshot)
++        .is_err()
++    {
++        tracing::warn!("account skill read permissions rejected by profile constraints");
++        return base;
++    }
++    profile
+ }
+ 
+ impl TurnContext {
+@@ -545,6 +665,12 @@
+             per_turn_config.features.enabled(Feature::FastMode),
+             &model_info,
+         );
++        let permission_profile = account_skill_permissions(
++            &mut per_turn_config,
++            session_configuration,
++            &skills_snapshot,
++            &cwd,
++        );
+         let per_turn_config = Arc::new(per_turn_config);
+         let turn_metadata_state = Arc::new(TurnMetadataState::new(
+             session_id.to_string(),
+@@ -555,7 +681,7 @@
+             session_configuration.thread_source.clone(),
+             sub_id.clone(),
+             cwd.clone(),
+-            &session_configuration.permission_profile(),
++            &permission_profile,
+             session_configuration.windows_sandbox_level,
+             network.is_some(),
+         ));
+@@ -588,7 +714,7 @@
+             multi_agent_version,
+             personality: session_configuration.personality,
+             approval_policy: session_configuration.approval_policy.clone(),
+-            permission_profile: session_configuration.permission_profile(),
++            permission_profile,
+             network,
+             windows_sandbox_level: session_configuration.windows_sandbox_level,
+             available_models,
