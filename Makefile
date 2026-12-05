@@ -16,6 +16,10 @@ build:
 test:
 	./scripts/test-fork-management.sh
 
+.PHONY: test-feat137-historical-source
+test-feat137-historical-source:
+	./scripts/test-fork-management.sh --historical-feat137-source
+
 runtime-test:
 	./scripts/test-runtime.sh
 

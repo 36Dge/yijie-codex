@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+case "$#:${1:-}" in
+  0:) historical_source=false ;;
+  1:--historical-feat137-source) historical_source=true ;;
+  *) echo "Usage: $0 [--historical-feat137-source]" >&2; exit 2 ;;
+esac
+
 required=(
   README.md
   UPSTREAM.md
@@ -18,6 +24,7 @@ required=(
   docs/runtime-baseline-0.md
   scripts/check_agent_host_contracts.py
   scripts/check-feat137-deterministic-approval.py
+  scripts/check-feat137-retirement.py
   scripts/app-server-smoke.py
   scripts/runtime_manifest.py
   scripts/test_app_server_smoke.py
@@ -133,8 +140,12 @@ mkdir -p "$patched_workspace"
 git archive "$YIJIE_CODEX_UPSTREAM_COMMIT:$YIJIE_CODEX_UPSTREAM_SUBTREE" \
   | tar -x -C "$patched_workspace"
 ./scripts/apply-yijie-patches.sh "$patched_workspace"
-python3 scripts/check-feat137-deterministic-approval.py \
-  "$patched_workspace" \
-  .yijie/patches/0004-feat-137-deterministic-approval-producer.patch
+if [[ "$historical_source" == true ]]; then
+  python3 scripts/check-feat137-deterministic-approval.py \
+    "$patched_workspace" \
+    .yijie/patches/0004-feat-137-deterministic-approval-producer.patch
+else
+  python3 scripts/check-feat137-retirement.py
+fi
 
 echo "Fork-management metadata and scripts are valid."

@@ -20,3 +20,9 @@ Host/Desktop 正常及 stable 入口恢复使用已存在的 FEAT-136 两补丁 
 本仓库没有整体回滚。原四补丁 fork source、schema、测试和 canonical build 脚本只保留可审计的历史；它们不能证明 FEAT-137 已验收，也不是当前 Desktop 的 artifact 来源。当前 checkout 的 `make build` 仍描述历史四补丁 candidate，**不得用于此退休后的正常入口或重新开展 FEAT-137 D4**。若其他需求需要重建有效基线，应从上面不可变两补丁 source 开独立需求，按 Runtime→Contracts→Host→Desktop 流程重新冻结，不复制旧 feature gate。
 
 原有 FEAT-137 分支完整 bundle、精确 refs 和其他仓库未提交补丁存放于 `/Users/jack/Downloads/Personal_Info/FEAT-137-retirement-2026-09-05/`。保留归档用于审计和灾难恢复，不代表未来重启需求。
+
+## 2026-12-06 仓库测试入口
+
+按 Owner 本次确认，`make test` 在四补丁重放后核对封存提交 `0ec75b96875562641e3df921055eb1410867c3e2` 中四个补丁和历史检查器的 SHA-256，并检查日常 Runtime 的实际补丁选择。CrossBSD 工作区还要匹配 Contracts 的不可变退役裁决、通过 Host 的旧开关拒绝测试和 Desktop 的退役入口检查。单独检出 Runtime 时，输出会标明消费者验证未执行。`python3 scripts/check-feat137-retirement.py --require-consumers` 可在集成环境强制要求三个兄弟仓库。
+
+`make test-feat137-historical-source` 保留原严格静态检查。封存版本缺少该检查要求的 `app-server/src/lib.rs` 补丁段，历史验证仍未通过。默认入口的成功只证明封存完整性和已执行的退役检查。
